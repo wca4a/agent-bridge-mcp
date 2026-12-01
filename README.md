@@ -10,7 +10,7 @@ Everything stays 100% local on your laptop—no tunnels, no cloud database, and 
 
 ---
 
-## Install (for your friend)
+## Install
 
 Requires Python 3.11+ (easiest with [`uv`](https://docs.astral.sh/uv/)).
 
