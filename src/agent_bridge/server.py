@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,13 +39,31 @@ class BridgeRuntime:
             dispatcher=dispatcher,
         )
 
+    def best_effort_refresh(self) -> dict[str, Any] | None:
+        try:
+            return self.indexer.sync(force=False, blocking=False).to_dict()
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                return {"skipped_locked": True, "warning": str(exc)}
+            raise
+
     def sync_and_persist_projects(self, *, force: bool = False) -> dict[str, Any] | None:
         prev = {str(p) for p in self.cfg.discovered_projects}
-        report = self.indexer.sync(force=force) if force else self.indexer.sync_if_stale()
+        try:
+            report = (
+                self.indexer.sync(force=force, blocking=True)
+                if force
+                else self.indexer.sync_if_stale()
+            )
+        except sqlite3.OperationalError as exc:
+            if not force and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                return {"skipped_locked": True, "warning": str(exc)}
+            raise
         if report is not None:
-            curr = {str(p) for p in self.cfg.discovered_projects}
-            if curr != prev and self.cfg.config_path.is_file():
-                save_config(self.cfg)
+            if not report.skipped_locked:
+                curr = {str(p) for p in self.cfg.discovered_projects}
+                if curr != prev and self.cfg.config_path.is_file():
+                    save_config(self.cfg)
             return report.to_dict()
         return None
 
@@ -219,7 +238,7 @@ def build_mcp_server(cfg: BridgeConfig | None = None) -> MCPServer:
             project_path=project_path,
             mode=mode,
         )
-        rt.indexer.sync(force=False)
+        rt.best_effort_refresh()
         return {"written": [r.to_dict() for r in results]}
 
     @mcp.tool()
@@ -241,14 +260,14 @@ def build_mcp_server(cfg: BridgeConfig | None = None) -> MCPServer:
             old_text=old_text,
             new_text=new_text,
         )
-        rt.indexer.sync(force=False)
+        rt.best_effort_refresh()
         return res.to_dict()
 
     @mcp.tool()
     def undo_last_write() -> dict[str, Any]:
         """Undo the most recent memory or prompt file write made through agent-bridge."""
         info = rt.writer.undo_last_write()
-        rt.indexer.sync(force=False)
+        rt.best_effort_refresh()
         return info
 
     @mcp.tool()
@@ -275,7 +294,7 @@ def build_mcp_server(cfg: BridgeConfig | None = None) -> MCPServer:
             safety_mode=safety_mode,
             timeout_sec=timeout_sec,
         )
-        rt.indexer.sync(force=False)
+        rt.best_effort_refresh()
         return res.to_dict()
 
     @mcp.tool()
@@ -308,7 +327,7 @@ def build_mcp_server(cfg: BridgeConfig | None = None) -> MCPServer:
         """Check status or retrieve the completed reply for an async turn started with start_turn."""
         status = rt.dispatcher.poll_turn(job_id)
         if status.get("status") in ("completed", "failed", "timed_out"):
-            rt.indexer.sync(force=False)
+            rt.best_effort_refresh()
         return status
 
     return mcp

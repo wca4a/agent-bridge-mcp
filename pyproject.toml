@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-bridge-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local MCP server and CLI bridging Claude Code, OpenAI Codex, and Google Antigravity turns, memories, and prompt files for Grokbot."
 readme = "README.md"
 requires-python = ">=3.11"

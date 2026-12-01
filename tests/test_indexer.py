@@ -140,3 +140,39 @@ def test_indexer_auto_discovers_and_searches(tmp_path: Path) -> None:
     assert full_doc is not None
     assert "region iad" in full_doc["content"]
     db.close()
+
+
+def test_concurrent_reader_never_locks_during_active_sync(tmp_path: Path) -> None:
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, _ = _make_fixture_env(tmp_path)
+    db_writer = BridgeDB(cfg.db_path)
+    indexer_writer = BridgeIndexer(cfg, db_writer)
+    indexer_writer.sync(force=True)
+
+    # Simulate another process holding sync.lock while a second BridgeDB + BridgeIndexer serves queries
+    db_reader = BridgeDB(cfg.db_path)
+    indexer_reader = BridgeIndexer(cfg, db_reader)
+
+    cfg.ensure_dirs()
+    with indexer_writer.lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            # Non-blocking sync_if_stale should skip cleanly instead of blocking or failing
+            report = indexer_reader.sync_if_stale()
+            assert report is not None
+            assert report.skipped_locked is True
+
+            # Concurrent reads from WAL succeed without raising "database is locked"
+            def _query(_i: int) -> int:
+                return len(db_reader.search_turns("Redis"))
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                counts = list(pool.map(_query, range(12)))
+            assert all(c == 1 for c in counts)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    db_reader.close()
+    db_writer.close()

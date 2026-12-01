@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,9 +13,6 @@ from typing import Any
 from .parsers.common import ParsedDocument, ParsedSession
 
 SCHEMA_SQL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS indexed_files (
     file_path TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -138,19 +137,48 @@ class BridgeDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA_SQL)
-        self._conn.commit()
+        self._init_pragmas_and_schema()
+
+    def _init_pragmas_and_schema(self) -> None:
+        last_err: Exception | None = None
+        for attempt in range(6):
+            try:
+                with self._lock:
+                    self._conn.execute("PRAGMA busy_timeout = 30000")
+                    self._conn.execute("PRAGMA journal_mode = WAL")
+                    self._conn.execute("PRAGMA synchronous = NORMAL")
+                    self._conn.execute("PRAGMA foreign_keys = ON")
+                    self._conn.executescript(SCHEMA_SQL)
+                    self._conn.commit()
+                return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    raise
+                last_err = exc
+                time.sleep(0.1 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def get_indexed_files(self) -> dict[str, tuple[float, int]]:
-        cur = self._conn.execute("SELECT file_path, mtime, size FROM indexed_files")
-        return {row["file_path"]: (row["mtime"], row["size"]) for row in cur.fetchall()}
+        with self._lock:
+            cur = self._conn.execute("SELECT file_path, mtime, size FROM indexed_files")
+            return {row["file_path"]: (row["mtime"], row["size"]) for row in cur.fetchall()}
 
-    def record_indexed_file(self, file_path: str, kind: str, mtime: float, size: int) -> None:
+    def _record_indexed_file_in_tx(
+        self, file_path: str, kind: str, mtime: float, size: int
+    ) -> None:
         now = datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
         self._conn.execute(
             """
@@ -165,20 +193,32 @@ class BridgeDB:
             (file_path, kind, mtime, size, now),
         )
 
-    def remove_missing_files(self, live_paths: set[str]) -> int:
-        existing = set(self.get_indexed_files().keys())
-        stale = existing - live_paths
-        if not stale:
-            return 0
-        for path in stale:
-            self._conn.execute("DELETE FROM sessions WHERE source_path = ?", (path,))
-            self._conn.execute("DELETE FROM documents WHERE file_path = ?", (path,))
-            self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (path,))
-        self._conn.commit()
-        return len(stale)
+    def record_indexed_file(self, file_path: str, kind: str, mtime: float, size: int) -> None:
+        with self._lock, self._conn:
+            self._record_indexed_file_in_tx(file_path, kind, mtime, size)
 
-    def upsert_session(self, session: ParsedSession) -> None:
-        with self._conn:
+    def remove_missing_files(self, live_paths: set[str]) -> int:
+        with self._lock:
+            existing = set(self.get_indexed_files().keys())
+            stale = existing - live_paths
+            if not stale:
+                return 0
+            with self._conn:
+                for path in stale:
+                    self._conn.execute("DELETE FROM sessions WHERE source_path = ?", (path,))
+                    self._conn.execute("DELETE FROM documents WHERE file_path = ?", (path,))
+                    self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (path,))
+            return len(stale)
+
+    def upsert_session(
+        self,
+        session: ParsedSession,
+        *,
+        file_kind: str | None = None,
+        mtime: float | None = None,
+        size: int | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM turns WHERE client = ? AND session_id = ?",
                 (session.client, session.session_id),
@@ -235,9 +275,18 @@ class BridgeDB:
                         for t in session.turns
                     ],
                 )
+            if file_kind is not None and mtime is not None and size is not None:
+                self._record_indexed_file_in_tx(session.source_path, file_kind, mtime, size)
 
-    def upsert_document(self, doc: ParsedDocument) -> None:
-        with self._conn:
+    def upsert_document(
+        self,
+        doc: ParsedDocument,
+        *,
+        file_kind: str | None = None,
+        mtime: float | None = None,
+        size: int | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO documents (
@@ -268,30 +317,34 @@ class BridgeDB:
                     doc.updated_at,
                 ),
             )
+            if file_kind is not None and mtime is not None and size is not None:
+                self._record_indexed_file_in_tx(doc.file_path, file_kind, mtime, size)
 
     def commit(self) -> None:
-        self._conn.commit()
+        with self._lock:
+            self._conn.commit()
 
     def stats(self) -> dict[str, Any]:
-        by_client: dict[str, dict[str, int]] = {}
-        for row in self._conn.execute(
-            "SELECT client, COUNT(*) AS sessions, COALESCE(SUM(turn_count), 0) AS turns "
-            "FROM sessions GROUP BY client"
-        ):
-            by_client.setdefault(row["client"], {"sessions": 0, "turns": 0, "documents": 0})
-            by_client[row["client"]]["sessions"] = row["sessions"]
-            by_client[row["client"]]["turns"] = row["turns"]
-        for row in self._conn.execute(
-            "SELECT client, COUNT(*) AS docs FROM documents GROUP BY client"
-        ):
-            by_client.setdefault(row["client"], {"sessions": 0, "turns": 0, "documents": 0})
-            by_client[row["client"]]["documents"] = row["docs"]
-        return {
-            "by_client": by_client,
-            "total_sessions": sum(v["sessions"] for v in by_client.values()),
-            "total_turns": sum(v["turns"] for v in by_client.values()),
-            "total_documents": sum(v["documents"] for v in by_client.values()),
-        }
+        with self._lock:
+            by_client: dict[str, dict[str, int]] = {}
+            for row in self._conn.execute(
+                "SELECT client, COUNT(*) AS sessions, COALESCE(SUM(turn_count), 0) AS turns "
+                "FROM sessions GROUP BY client"
+            ):
+                by_client.setdefault(row["client"], {"sessions": 0, "turns": 0, "documents": 0})
+                by_client[row["client"]]["sessions"] = row["sessions"]
+                by_client[row["client"]]["turns"] = row["turns"]
+            for row in self._conn.execute(
+                "SELECT client, COUNT(*) AS docs FROM documents GROUP BY client"
+            ):
+                by_client.setdefault(row["client"], {"sessions": 0, "turns": 0, "documents": 0})
+                by_client[row["client"]]["documents"] = row["docs"]
+            return {
+                "by_client": by_client,
+                "total_sessions": sum(v["sessions"] for v in by_client.values()),
+                "total_turns": sum(v["turns"] for v in by_client.values()),
+                "total_documents": sum(v["documents"] for v in by_client.values()),
+            }
 
     def list_sessions(
         self,
@@ -325,7 +378,8 @@ class BridgeDB:
             LIMIT ?
         """
         params.append(max(1, min(limit, 200)))
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 
     def get_session(
         self,
@@ -337,29 +391,30 @@ class BridgeDB:
         include_tool_outputs: bool = False,
         include_thinking: bool = False,
     ) -> dict[str, Any] | None:
-        if client:
-            sess = self._conn.execute(
-                "SELECT * FROM sessions WHERE client = ? AND session_id = ?",
-                (client, session_id),
-            ).fetchone()
-        else:
-            sess = self._conn.execute(
-                "SELECT * FROM sessions WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-        if not sess:
-            return None
-        role_clause = "" if include_tool_outputs else "AND role != 'tool'"
-        rows = self._conn.execute(
-            f"""
-            SELECT turn_index, role, text, thinking, tool_calls_json, timestamp, model
-            FROM turns
-            WHERE client = ? AND session_id = ? AND turn_index >= ? {role_clause}
-            ORDER BY turn_index ASC
-            LIMIT ?
-            """,
-            (sess["client"], sess["session_id"], max(0, start_turn), max(1, min(limit, 300))),
-        ).fetchall()
+        with self._lock:
+            if client:
+                sess = self._conn.execute(
+                    "SELECT * FROM sessions WHERE client = ? AND session_id = ?",
+                    (client, session_id),
+                ).fetchone()
+            else:
+                sess = self._conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            if not sess:
+                return None
+            role_clause = "" if include_tool_outputs else "AND role != 'tool'"
+            rows = self._conn.execute(
+                f"""
+                SELECT turn_index, role, text, thinking, tool_calls_json, timestamp, model
+                FROM turns
+                WHERE client = ? AND session_id = ? AND turn_index >= ? {role_clause}
+                ORDER BY turn_index ASC
+                LIMIT ?
+                """,
+                (sess["client"], sess["session_id"], max(0, start_turn), max(1, min(limit, 300))),
+            ).fetchall()
         turns: list[dict[str, Any]] = []
         for r in rows:
             item = {
@@ -425,7 +480,8 @@ class BridgeDB:
             LIMIT ?
         """
         params.append(max(1, min(limit, 100)))
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 
     def list_documents(
         self,
@@ -460,7 +516,8 @@ class BridgeDB:
             LIMIT ?
         """
         params.append(max(1, min(limit, 500)))
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 
     def search_documents(
         self,
@@ -504,24 +561,27 @@ class BridgeDB:
             LIMIT ?
         """
         params.append(max(1, min(limit, 100)))
-        return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 
     def read_document(self, id_or_path: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT doc_id, client, kind, scope, project_path, file_path, title, content, sha256, updated_at "
-            "FROM documents WHERE doc_id = ? OR file_path = ?",
-            (id_or_path, str(Path(id_or_path).expanduser().resolve()) if "/" in id_or_path else id_or_path),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT doc_id, client, kind, scope, project_path, file_path, title, content, sha256, updated_at "
+                "FROM documents WHERE doc_id = ? OR file_path = ?",
+                (id_or_path, str(Path(id_or_path).expanduser().resolve()) if "/" in id_or_path else id_or_path),
+            ).fetchone()
         return dict(row) if row else None
 
     def distinct_project_paths(self) -> list[str]:
-        rows = self._conn.execute(
-            """
-            SELECT DISTINCT project_path FROM sessions
-            WHERE project_path IS NOT NULL AND project_path != ''
-            UNION
-            SELECT DISTINCT project_path FROM documents
-            WHERE project_path IS NOT NULL AND project_path != ''
-            """
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT project_path FROM sessions
+                WHERE project_path IS NOT NULL AND project_path != ''
+                UNION
+                SELECT DISTINCT project_path FROM documents
+                WHERE project_path IS NOT NULL AND project_path != ''
+                """
+            ).fetchall()
         return [r[0] for r in rows if r[0]]
